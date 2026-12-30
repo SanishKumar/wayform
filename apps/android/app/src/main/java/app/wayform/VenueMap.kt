@@ -56,7 +56,20 @@ enum class MapViewMode { DEPTH, PLAN }
 private val MapInk = Color(0xFF101116)
 private val RouteLime = Color(0xFFCBFF78)
 private val MapText = Color(0xFFDBE4DA)
-private val MapShadow = Color(0xB3080B0A)
+private val OutdoorPassages = setOf("corridor", "entrance")
+private const val PitchCos = .9396926f
+private const val PitchSin = .34202015f
+private const val VerticalScale = .76f
+
+internal fun pitchMapPoint(point: Offset) = Offset(
+    PitchCos * point.x - PitchSin * point.y,
+    VerticalScale * (PitchSin * point.x + PitchCos * point.y),
+)
+
+internal fun unpitchMapPoint(point: Offset): Offset {
+    val depth = point.y / VerticalScale
+    return Offset(PitchCos * point.x + PitchSin * depth, -PitchSin * point.x + PitchCos * depth)
+}
 
 private fun JSONArray.mapPoint() = Offset(getDouble(0).toFloat(), getDouble(1).toFloat())
 
@@ -67,9 +80,18 @@ private data class SiteBuilding(val name: String, val storeys: Int, val footprin
 private data class SiteFeature(val kind: String, val position: Offset)
 private data class MapNode(val id: String, val floor: String, val point: Offset)
 private data class MapMarker(val point: Offset, val caption: String, val isDestination: Boolean)
-private data class MapWall(val from: Offset, val to: Offset, val interior: Boolean)
+private data class MapWall(
+    val from: Offset,
+    val to: Offset,
+    val interior: Boolean,
+    val startCap: Boolean,
+    val endCap: Boolean,
+)
+private data class MapThreshold(val portal: VenuePortal, val from: Offset, val to: Offset)
+private data class WallOpening(val portal: VenuePortal, val span: ClosedFloatingPointRange<Float>)
+private data class RoomStructure(val walls: List<MapWall>, val thresholds: List<MapThreshold>)
 
-private fun polygon(points: List<Offset>) = Path().apply {
+internal fun mapPolygon(points: List<Offset>) = Path().apply {
     moveTo(points.first().x, points.first().y)
     points.drop(1).forEach { lineTo(it.x, it.y) }
     close()
@@ -104,55 +126,38 @@ private fun List<Offset>.containsPoint(point: Offset): Boolean {
     return inside
 }
 
-private fun roomColor(kind: String) = when (kind) {
-    "corridor" -> Color(0xFF65766C)
-    "entrance", "lobby" -> Color(0xFF4E6659)
-    "vertical-circulation" -> Color(0xFF3F625D)
-    "service" -> Color(0xFF495B58)
-    "restricted" -> Color(0xFF303C3B)
-    else -> Color(0xFF3D4F4A)
-}
-
-private fun groundColor(kind: String) = when (kind) {
-    "lawn" -> Color(0xFF374A37)
-    "planting" -> Color(0xFF344B36)
-    "water" -> Color(0xFF255358)
-    "paving" -> Color(0xFF52615A)
-    "parking" -> Color(0xFF3C4845)
-    "road" -> Color(0xFF333D3A)
-    else -> Color(0xFF394A40)
-}
-
-private fun roomWalls(area: MapArea, portals: List<VenuePortal>): List<MapWall> {
-    val clockwise = area.points.indices.sumOf { index ->
-        val a = area.points[index]
-        val b = area.points[(index + 1) % area.points.size]
-        (a.x * b.y - b.x * a.y).toDouble()
-    } > 0.0
-    return buildList {
-        area.points.forEachIndexed { index, from ->
-            val to = area.points[(index + 1) % area.points.size]
-            val edge = to - from
-            val length = edge.getDistance()
-            if (length == 0f) return@forEachIndexed
-            val openings = portals.mapNotNull { portal ->
-                val delta = Offset(portal.x, portal.y) - from
-                val t = (delta.x * edge.x + delta.y * edge.y) / (length * length)
-                val across = (delta - edge * t).getDistance()
-                if (t !in 0f..1f || across > .12f) return@mapNotNull null
-                val halfWidth = portal.width / (2 * length)
-                (t - halfWidth).coerceAtLeast(0f)..(t + halfWidth).coerceAtMost(1f)
-            }.sortedBy { it.start }
-            val screenX = edge.x - edge.y * .28f
-            val interior = if (clockwise) screenX > 0f else screenX < 0f
-            var previous = 0f
-            for (opening in openings) {
-                if (opening.start > previous) add(MapWall(from + edge * previous, from + edge * opening.start, interior))
-                previous = maxOf(previous, opening.endInclusive)
+private fun roomStructure(area: MapArea, portals: List<VenuePortal>): RoomStructure {
+    val clockwise = clockwiseOnMap(area.points)
+    val walls = mutableListOf<MapWall>()
+    val thresholds = mutableListOf<MapThreshold>()
+    area.points.forEachIndexed { index, from ->
+        val to = area.points[(index + 1) % area.points.size]
+        val edge = to - from
+        val length = edge.getDistance()
+        if (length == 0f) return@forEachIndexed
+        val openings = portals.mapNotNull { portal ->
+            val delta = Offset(portal.x, portal.y) - from
+            val t = (delta.x * edge.x + delta.y * edge.y) / (length * length)
+            val across = (delta - edge * t).getDistance()
+            if (t !in 0f..1f || across > .12f) return@mapNotNull null
+            val halfWidth = portal.width / (2 * length)
+            WallOpening(portal, (t - halfWidth).coerceAtLeast(0f)..(t + halfWidth).coerceAtMost(1f))
+        }.sortedBy { it.span.start }
+        val viewX = edge.x * PitchCos - edge.y * PitchSin
+        val interior = if (clockwise) viewX > 0f else viewX < 0f
+        var previous = 0f
+        for ((portal, opening) in openings) {
+            val start = from + edge * opening.start
+            val end = from + edge * opening.endInclusive
+            thresholds += MapThreshold(portal, start, end)
+            if (opening.start > previous) {
+                walls += MapWall(from + edge * previous, start, interior, previous > 0f, true)
             }
-            if (previous < 1f) add(MapWall(from + edge * previous, to, interior))
+            previous = maxOf(previous, opening.endInclusive)
         }
+        if (previous < 1f) walls += MapWall(from + edge * previous, to, interior, previous > 0f, false)
     }
+    return RoomStructure(walls, thresholds)
 }
 
 @Composable
@@ -204,11 +209,12 @@ fun VenueMap(
             }
         }.toSet()
     }
-    val walls = remember(indoorRooms, catalog.portals, floorId) {
+    val interior = remember(indoorRooms, catalog.portals, floorId) {
         val portals = catalog.portals.filter { it.floorId == floorId }
-        indoorRooms.filter { it.kind != "corridor" }.flatMap { room ->
-            roomWalls(room, portals.filter { room.id in it.rooms })
+        val structures = indoorRooms.filter { it.kind != "corridor" }.map { room ->
+            roomStructure(room, portals.filter { room.id in it.rooms })
         }
+        RoomStructure(structures.flatMap { it.walls }, structures.flatMap { it.thresholds }.distinctBy { it.portal })
     }
     val nodes = remember(route) {
         route?.optJSONArray("path")?.objects().orEmpty().map { node ->
@@ -242,8 +248,8 @@ fun VenueMap(
     }
 
     val pitched = mode == MapViewMode.DEPTH
-    fun plane(point: Offset): Offset =
-        if (pitched) Offset(point.x - point.y * .28f, point.x * .20f + point.y * .82f) else point
+    val campusOverview = pitched && !gesturesEnabled && buildings.isNotEmpty()
+    fun plane(point: Offset): Offset = if (pitched) pitchMapPoint(point) else point
 
     val bounds = remember(outline, spaces, grounds, buildings, pitched) {
         val points = (outline + spaces.flatMap { it.points } + grounds.flatMap { it.points } + buildings.flatMap { it.footprint }).map { plane(it) }
@@ -325,78 +331,69 @@ fun VenueMap(
             fun project(p: Offset, height: Float = 0f) = offset + plane(p) * scale - Offset(0f, height * scale)
             fun projected(points: List<Offset>, height: Float = 0f) = points.map { project(it, height) }
             val floorPoints = projected(outline)
-            val floorShape = polygon(floorPoints)
+            val floorShape = mapPolygon(floorPoints)
+            val backdropRadius = size.minDimension * 1.12f
 
             drawRect(Brush.radialGradient(
-                colors = if (site == null) listOf(Color(0xFF2A2D35), Color(0xFF181B23), MapInk)
-                    else listOf(Color(0xFF293B31), Color(0xFF1A2321), MapInk),
+                colors = if (site == null) listOf(Color(0xFF292E36), Color(0xFF191C24), MapInk)
+                    else CampusBackdrop,
                 center = frameCenter,
-                radius = size.minDimension * 1.12f
+                radius = backdropRadius
             ))
-            if (pitched) {
-                val shadow = Offset(3.dp.toPx(), 9.dp.toPx())
-                drawPath(polygon(floorPoints.map { it + shadow }), MapShadow)
-            }
-            drawPath(floorShape, if (site != null) Color(0xFF314138) else Color(0xFF222F2A))
-            grounds.forEach { ground ->
-                val shape = polygon(projected(ground.points))
-                drawPath(shape, groundColor(ground.kind))
-                drawPath(shape, Color(0x3370836E), style = Stroke(.55.dp.toPx()))
-            }
-
-            if (site == null && pitched) {
-                val drop = min(sectionDepth * scale * .35f, 14.dp.toPx())
-                drawFrontFaces(floorPoints, drop, Color(0xFF303C39), Color(0xFF26312F))
-                drawPath(floorShape, Color(0xFF293631))
-            }
-
-            buildings.forEach { building ->
-                val points = projected(building.footprint)
-                val shape = polygon(points)
-                val cutaway = spaces.any { building.footprint.containsPoint(Rect(
-                    it.points.minOf { p -> p.x }, it.points.minOf { p -> p.y },
-                    it.points.maxOf { p -> p.x }, it.points.maxOf { p -> p.y }
-                ).center) }
-                val rise = if (cutaway) scale * .55f else scale * 2.9f * building.storeys
-                val top = if (pitched) points.map { it - Offset(0f, rise) } else points
+            if (site != null) {
+                drawCampusGround("lawn", floorPoints, scale, detailed = pitched)
+                grounds.forEach { ground ->
+                    drawCampusGround(ground.kind, projected(ground.points), scale, detailed = pitched)
+                }
+                spaces.filter { it !in indoorRooms && it.kind in OutdoorPassages }.forEach { space ->
+                    drawCampusGround("paving", projected(space.points), scale, detailed = pitched)
+                }
+            } else {
                 if (pitched) {
-                    drawPath(polygon(points.map { it + Offset(rise * .55f, rise * .8f) }), MapShadow)
-                    drawFrontFaces(top, rise, Color(0xFF3D4948), Color(0xFF2E3B3A))
+                    val offsetShadow = Offset(3.dp.toPx(), 5.dp.toPx())
+                    drawPath(mapPolygon(floorPoints.map { it + offsetShadow }), Color(0x830A1016))
                 }
-                drawPath(if (pitched) polygon(top) else shape, Color(0xFF525F5A))
-                drawPath(if (pitched) polygon(top) else shape, Color(0xFF7D8B80), style = Stroke(.65.dp.toPx()))
+                drawPath(floorShape, Color(0xFF353E43))
             }
 
-            val screenRooms = spaces.map { it to projected(it.points) }
-            screenRooms.forEach { (space, points) ->
-                val shape = polygon(points)
-                val bounds = shape.getBounds()
-                val indoor = space in indoorRooms
-                val color = if (indoor) roomColor(space.kind) else Color(0xFF506259)
-                drawPath(shape, Brush.linearGradient(listOf(color, color.copy(alpha = .78f)), bounds.topLeft, bounds.bottomRight))
-                if (!indoor) drawPath(shape, Color(0x4D778981), style = Stroke(.68.dp.toPx()))
-            }
-            walls.forEach { wall ->
-                val from = project(wall.from)
-                val to = project(wall.to)
-                val height = if (wall.interior) .46f else .14f
-                val rise = if (pitched) min(sectionDepth * scale * height, 17.dp.toPx()) else 0f
-                drawRoomWall(from, to, rise, wall.interior)
-            }
-
-            features.forEach { feature ->
-                val p = project(feature.position)
-                val unit = scale.coerceAtMost(7.dp.toPx())
-                if (feature.kind == "tree") {
-                    val crown = if (pitched) p - Offset(0f, unit * 1.8f) else p
-                    drawCircle(Color(0x660B1510), unit * 1.6f, p + Offset(unit, unit * .68f))
-                    drawCircle(Color(0xFF314B33), unit * 1.5f, crown)
-                    drawCircle(Color(0xFF547048), unit * 1.16f, crown - Offset(unit * .28f, unit * .26f))
-                    drawCircle(Color(0xFF6B8153), unit * .64f, crown - Offset(unit * .46f, unit * .45f))
+            buildings.sortedBy { building -> building.footprint.map(::plane).maxOf { it.y } }.forEach { building ->
+                val points = projected(building.footprint)
+                val hasRooms = indoorRooms.any { room ->
+                    building.footprint.containsPoint(room.points.fold(Offset.Zero, Offset::plus) / room.points.size.toFloat())
+                }
+                if (pitched && (campusOverview || !hasRooms)) {
+                    drawBuildingExterior(points, building.storeys, scale)
                 } else {
-                    drawCircle(if (feature.kind == "fountain") Color(0xFF94C5C8) else Color(0xFF8D9786), unit * .62f, p)
+                    val footprint = mapPolygon(points)
+                    drawPath(footprint, Color(0xFF546058))
+                    drawPath(footprint, Color(0xFF819084), style = Stroke(.65.dp.toPx()))
                 }
             }
+
+            val screenRooms = spaces.asSequence()
+                .filter { it !in indoorRooms || !campusOverview }
+                .map { it to projected(it.points) }
+                .toList()
+            if (!campusOverview) {
+                val tileOrigin = project(Offset.Zero)
+                screenRooms.forEach { (space, points) ->
+                    if (space in indoorRooms) drawInteriorFloor(space.kind, points, scale, pitched, tileOrigin = tileOrigin)
+                }
+                if (pitched) interior.thresholds.forEach { threshold ->
+                    drawDoorThreshold(project(threshold.from), project(threshold.to), scale)
+                }
+                val orderedWalls = if (pitched) interior.walls.sortedBy { plane((it.from + it.to) / 2f).y } else interior.walls
+                orderedWalls.forEach { wall ->
+                    val height = if (wall.interior) .57f else .19f
+                    val rise = if (pitched) min(sectionDepth * scale * height, 21.dp.toPx()) else 0f
+                    drawInteriorWall(project(wall.from), project(wall.to), rise, wall.interior, scale, wall.startCap, wall.endCap)
+                }
+            }
+
+            features.sortedBy { plane(it.position).y }.forEach { feature ->
+                drawCampusProp(feature.kind, feature.position, project(feature.position), scale, pitched)
+            }
+            if (campusOverview) fadeCampusBoundary(floorPoints, frameCenter, backdropRadius, scale)
 
             val labels = mutableListOf<Rect>()
             val markerPoints = markers.map { project(it.point) }
@@ -409,7 +406,7 @@ fun VenueMap(
             screenRooms.filter { (area, _) ->
                 area.kind !in setOf("corridor", "restricted") && (gesturesEnabled || area.kind in setOf("entrance", "lobby"))
             }.forEach { (area, points) ->
-                val shapeBounds = polygon(points).getBounds()
+                val shapeBounds = mapPolygon(points).getBounds()
                 val lines = roomLabel(area.name, labelPaint, shapeBounds.width - 10.dp.toPx())
                 val lineHeight = labelPaint.descent() - labelPaint.ascent()
                 if (lines.isEmpty() || lines.size * lineHeight > shapeBounds.height - 4.dp.toPx()) return@forEach
@@ -434,7 +431,8 @@ fun VenueMap(
             if (!gesturesEnabled && buildings.isNotEmpty()) {
                 labelPaint.textSize = 10.sp.toPx()
                 buildings.forEach { building ->
-                    val p = polygon(projected(building.footprint)).getBounds().center
+                    val roof = if (campusOverview) building.storeys.coerceIn(1, 40) * 3.2f else 0f
+                    val p = mapPolygon(projected(building.footprint, roof)).getBounds().center
                     val width = labelPaint.measureText(building.name) / 2f + 6.dp.toPx()
                     val h = 10.dp.toPx()
                     val position = Rect(p.x - width, p.y - h, p.x + width, p.y + h)
@@ -445,7 +443,7 @@ fun VenueMap(
             if (lineWidth != null) {
                 // A pitched view compresses one axis. Use a lower bound of its
                 // stretch so the stroke still fits in the checked display envelope.
-                val stroke = (lineWidth * scale * if (pitched) .80f else 1f).coerceAtMost(9.dp.toPx())
+                val stroke = (lineWidth * scale * if (pitched) VerticalScale else 1f).coerceAtMost(9.dp.toPx())
                 segmentPoints.forEach { (from, to) ->
                     drawLine(Color(0xFF293B24), from, to, strokeWidth = stroke, cap = StrokeCap.Round)
                     drawLine(RouteLime, from, to, strokeWidth = stroke * .76f, cap = StrokeCap.Round)
@@ -509,38 +507,6 @@ private fun DrawScope.drawMapCaption(
         it.nativeCanvas.drawRoundRect(RectF(rect.left, rect.top, rect.right, rect.bottom), radius, radius, bubblePaint)
         it.nativeCanvas.drawText(text, rect.center.x, baseline, labelPaint)
     }
-}
-
-private fun DrawScope.drawFrontFaces(points: List<Offset>, drop: Float, near: Color, side: Color) {
-    // The lower half of the outline is visible from the same direction as the
-    // pitch. Winding matters on venue packages with counterclockwise outlines.
-    val clockwise = points.indices.sumOf { index ->
-        val a = points[index]
-        val b = points[(index + 1) % points.size]
-        (a.x * b.y - b.x * a.y).toDouble()
-    } > 0.0
-    val step = Offset(0f, drop)
-    points.forEachIndexed { index, from ->
-        val to = points[(index + 1) % points.size]
-        val directedX = if (clockwise) to.x - from.x else from.x - to.x
-        if (directedX < 0f) {
-            val color = if (kotlin.math.abs(to.y - from.y) > -directedX * .45f) side else near
-            drawPath(polygon(listOf(from, to, to + step, from + step)), color)
-        }
-    }
-}
-
-private fun DrawScope.drawRoomWall(from: Offset, to: Offset, rise: Float, interior: Boolean) {
-    val lift = Offset(0f, rise)
-    val topFrom = from - lift
-    val topTo = to - lift
-    if (rise > 0f) {
-        val face = if (interior) Color(0xFF78877F) else Color(0xFF445750)
-        drawPath(polygon(listOf(from, to, topTo, topFrom)), face)
-        drawLine(Color(0x770F1A16), from, to, strokeWidth = 1.2.dp.toPx())
-    }
-    val cap = if (interior && rise > 0f) Color(0xFFB3BAA9) else Color(0xFF8A9D90)
-    drawLine(cap, topFrom, topTo, strokeWidth = .95.dp.toPx())
 }
 
 private fun lineIntersectsRect(a: Offset, b: Offset, rect: Rect): Boolean {
